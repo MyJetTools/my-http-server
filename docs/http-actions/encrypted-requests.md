@@ -101,3 +101,27 @@ HttpOutput::as_json(result).encode(&info.key).into_ok_result(false)
 - **Retries.** A retry that should go through encrypts the body again: a fresh `ts` and a fresh salt. Resending the same bytes is a replay, and it is refused. fl-url resends the bytes it built (and replays only idempotent methods), so a write that has to be retried is a new call.
 - **Limits.** The salts are kept by the `BodyEncryptionKeys`: every server of the process it is handed to shares them (a TCP port and a unix socket of the same service, say). Behind several instances, a copy sent to another instance passes, so these calls go to one instance. A restart forgets the salts: a body accepted just before the restart can be sent again for the rest of its window.
 - **Streamed bodies** (`#[http_body_as_stream]`) are handed on still encrypted, so the server checks nothing: an action that decrypts one itself checks it itself.
+
+## Opening a Body Yourself
+
+Whoever reads an encrypted request body itself - a streamed body in an action, a proxy that decrypts what it passes on - opens it with the keys the way the server does:
+
+```rust
+let keys: Arc<BodyEncryptionKeys> = /* the list handed to set_body_encryption_keys, or one of its own */;
+
+match keys.open_request_body(&bytes) {
+    Ok(OpenedRequestBody { encryption_info, body }) => {
+        // `body`: what the sender encrypted, `ts` taken off.
+        // `encryption_info.key`: the key that opened it - the answer is encrypted with it.
+    }
+    Err(refusal) => {
+        // refusal.status_code(): 400 (does not open) or 403 (a replay);
+        // refusal.to_string(): the text the server answers with.
+    }
+}
+```
+
+- It is the server's own check: the body is opened as an `EncryptedBody` with the first key that opens it, then its clock and its salt are checked against the replay guard of these keys. A body opened by hand is a replay to every server the same `BodyEncryptionKeys` are handed to, and the other way round.
+- `RequestBodyRefusal` is `DoesNotOpen(HttpBodyDecryptError)` (`400`), `ClockOff { off, max }` or `SaltSeen` (`403`).
+- Empty bytes are refused as `DoesNotOpen(NotEncrypted)`: an empty body carries nothing encrypted, so it is handed on as it is before this is called.
+- Decrypting is CPU work: a large body is opened on the blocking pool.

@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use my_http_utils::encryption::{
     EncryptedBody, HttpBodyDecryptError, HttpBodyEncryptionKey, HttpBodyEncryptionKeyError,
+    AES128GCM_CONTENT_ENCODING,
 };
 use rust_extensions::date_time::DateTimeAsMicroseconds;
 
-use crate::replay_guard::ReplayGuard;
+use crate::replay_guard::{Replay, ReplayGuard};
 
 /// A key for `Content-Encoding: aes128gcm` bodies with the id the application knows it by: an
 /// [`HttpBodyEncryptionKey`] of my-http-utils (32 random bytes, `openssl rand -base64 32`) and a
@@ -159,6 +160,31 @@ impl BodyEncryptionKeys {
         try_each_key(&self.snapshot(), |key| key.decrypt(body)).map(|(_, plain)| plain)
     }
 
+    /// A request body opened the way the server opens one before an action runs - for whoever
+    /// reads a body sent with `Content-Encoding: aes128gcm` itself (a proxy which decrypts what it
+    /// passes on, say), so that it is accepted and refused exactly as the server would do it:
+    /// decrypted as the standard's [`EncryptedBody`] with the first key of the list which opens
+    /// it, then checked for a replay against the salts every server these keys are handed to
+    /// keeps - a body opened here is a replay to them, and the other way round.
+    ///
+    /// `bytes` is the body as it came over the wire. Empty bytes are refused as
+    /// [`HttpBodyDecryptError::NotEncrypted`]: the standard has an empty body be empty bytes, with
+    /// nothing encrypted in them, so the caller hands one on as it is before it gets here.
+    ///
+    /// Decrypting is CPU work: open a large body on the blocking pool.
+    pub fn open_request_body(
+        &self,
+        bytes: &[u8],
+    ) -> Result<OpenedRequestBody, RequestBodyRefusal> {
+        if bytes.is_empty() {
+            return Err(RequestBodyRefusal::DoesNotOpen(
+                HttpBodyDecryptError::NotEncrypted,
+            ));
+        }
+
+        open_and_accept(&self.snapshot(), &self.replay_guard, bytes)
+    }
+
     /// The keys as they are now. They are read once per body, so a `set` while a body is being
     /// decrypted does not change the keys it is tried with.
     pub(crate) fn snapshot(&self) -> Arc<Vec<BodyEncryptionKey>> {
@@ -205,13 +231,122 @@ fn try_each_key<T>(
 ///
 /// `bytes` are not empty. Empty bytes are an empty body to the standard, which opens them with
 /// any key at all, so the caller hands them on before it gets here.
-pub(crate) fn open_request_body<'k>(
+pub(crate) fn open_with_any_key<'k>(
     keys: &'k [BodyEncryptionKey],
     bytes: &[u8],
 ) -> Result<(&'k BodyEncryptionKey, EncryptedBody), HttpBodyDecryptError> {
     debug_assert!(!bytes.is_empty(), "empty bytes open with any key");
 
     try_each_key(keys, |key| EncryptedBody::decrypt(bytes, key))
+}
+
+/// `bytes` - not empty - opened with the first of `keys` which opens them, and accepted by
+/// `replay_guard`: what the server does with an encrypted request body before the action runs, and
+/// what [`BodyEncryptionKeys::open_request_body`] does for whoever opens one itself.
+pub(crate) fn open_and_accept(
+    keys: &[BodyEncryptionKey],
+    replay_guard: &ReplayGuard,
+    bytes: &[u8],
+) -> Result<OpenedRequestBody, RequestBodyRefusal> {
+    let (key, opened) = open_with_any_key(keys, bytes).map_err(RequestBodyRefusal::DoesNotOpen)?;
+
+    let EncryptedBody {
+        salt,
+        timestamp,
+        body,
+    } = opened;
+
+    // A replay is refused before anything else is done with the body - before a compressed one
+    // is decompressed: a copy costs no more than its decryption.
+    replay_guard.accept(salt, timestamp)?;
+
+    Ok(OpenedRequestBody {
+        encryption_info: EncryptionInfo::new(key.clone(), bytes, salt, timestamp),
+        body,
+    })
+}
+
+/// A request body [`BodyEncryptionKeys::open_request_body`] opened: how it came encrypted, and the
+/// body itself - what the sender encrypted, without the clock it starts with.
+///
+/// `Debug` shows the length of the body, never the body: it is the plain text of something worth
+/// encrypting.
+pub struct OpenedRequestBody {
+    /// The key which opened the body - to answer with, [`HttpResultBuilder::encode`](crate::HttpResultBuilder::encode)
+    /// or [`HttpBodyEncryptionKey::encrypt`] - its salt and the sender's clock.
+    pub encryption_info: EncryptionInfo,
+    pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for OpenedRequestBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedRequestBody")
+            .field("encryption_info", &self.encryption_info)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+/// Why a request body sent with `Content-Encoding: aes128gcm` was refused. The server answers it
+/// before an action runs, and [`BodyEncryptionKeys::open_request_body`] gives it to whoever opens
+/// a body itself: [`status_code`](Self::status_code) and the text (`Display`) are those of the
+/// server's answer. The text never says how many keys there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBodyRefusal {
+    /// `400`: no key opens the body, it is damaged or cut short, or what opens is shorter than the
+    /// sender's clock it starts with.
+    DoesNotOpen(HttpBodyDecryptError),
+    /// `403`: it opened, and the sender's clock is `off` from the server's - more than `max`, in the
+    /// past or in the future.
+    ClockOff { off: Duration, max: Duration },
+    /// `403`: it opened, and a body with its salt was already accepted.
+    SaltSeen,
+}
+
+impl RequestBodyRefusal {
+    /// `400` for a body which does not open - the way a compressed body which does not decode is
+    /// answered - and `403` for a replay.
+    pub fn status_code(&self) -> u16 {
+        match self {
+            Self::DoesNotOpen(_) => 400,
+            Self::ClockOff { .. } | Self::SaltSeen => 403,
+        }
+    }
+}
+
+impl std::fmt::Display for RequestBodyRefusal {
+    /// What the server answers. For the clock it says by how much: a client whose clock drifts is
+    /// refused on every call, and this is how it learns why.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DoesNotOpen(err) => write!(
+                f,
+                "Can not read the encrypted request body (Content-Encoding: {}): {}",
+                AES128GCM_CONTENT_ENCODING, err
+            ),
+            Self::ClockOff { off, max } => write!(
+                f,
+                "Refused the encrypted request body (Content-Encoding: {}): the sender's clock (its timestamp) is {:?} off the server's clock, and at most {:?} either way is accepted",
+                AES128GCM_CONTENT_ENCODING, off, max
+            ),
+            Self::SaltSeen => write!(
+                f,
+                "Refused the encrypted request body (Content-Encoding: {}): a body with this salt was already accepted. A body is accepted once: a retry encrypts it again",
+                AES128GCM_CONTENT_ENCODING
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RequestBodyRefusal {}
+
+impl From<Replay> for RequestBodyRefusal {
+    fn from(replay: Replay) -> Self {
+        match replay {
+            Replay::ClockOff { off, max } => Self::ClockOff { off, max },
+            Replay::SaltSeen => Self::SaltSeen,
+        }
+    }
 }
 
 /// How a request body came encrypted. The server fills it in when it decrypts a body sent with
@@ -389,9 +524,9 @@ mod tests {
         .encrypt(&right);
         let cut = &body[..16 + 5 + 4096];
 
-        assert_eq!(open_request_body(&keys, cut).unwrap_err(), CutShort);
+        assert_eq!(open_with_any_key(&keys, cut).unwrap_err(), CutShort);
         assert_eq!(
-            open_request_body(&keys, b"plain").unwrap_err(),
+            open_with_any_key(&keys, b"plain").unwrap_err(),
             NotEncrypted
         );
     }
@@ -404,7 +539,7 @@ mod tests {
 
         let body = http_key(2).encrypt(b"1234567");
 
-        assert_eq!(open_request_body(&keys, &body).unwrap_err(), NoTimestamp);
+        assert_eq!(open_with_any_key(&keys, &body).unwrap_err(), NoTimestamp);
     }
 
     /// A body being decrypted keeps the keys it started with.
@@ -433,7 +568,7 @@ mod tests {
         let bytes = sent.encrypt(&right);
 
         let keys = vec![key("wrong", 1), right, key("another", 3)];
-        let (opened_with, opened) = open_request_body(&keys, &bytes).unwrap();
+        let (opened_with, opened) = open_with_any_key(&keys, &bytes).unwrap();
 
         assert_eq!(opened_with.get_id(), "right");
         assert_eq!(opened, sent);
@@ -455,13 +590,13 @@ mod tests {
         plain.extend_from_slice(br#"{"email":"a@b.com"}"#);
 
         let keys = vec![key("client", 4)];
-        let (_, opened) = open_request_body(&keys, &http_key(4).encrypt(&plain)).unwrap();
+        let (_, opened) = open_with_any_key(&keys, &http_key(4).encrypt(&plain)).unwrap();
 
         assert_eq!(opened.timestamp.unix_microseconds, 1_700_000_000_123_456);
         assert_eq!(opened.body, br#"{"email":"a@b.com"}"#);
 
         // The clock alone is an empty body.
-        let (_, opened) = open_request_body(&keys, &http_key(4).encrypt(&[0u8; 8])).unwrap();
+        let (_, opened) = open_with_any_key(&keys, &http_key(4).encrypt(&[0u8; 8])).unwrap();
         assert!(opened.body.is_empty());
     }
 
@@ -487,5 +622,127 @@ mod tests {
         assert_eq!(info.header_key_id, b"a1");
 
         assert_eq!(read_header(b"short"), (0, &b""[..]));
+    }
+
+    /// A request body the way a client sends one: the clock `seconds_ago`, a fresh salt.
+    fn request_body(key: &HttpBodyEncryptionKey, seconds_ago: i64, body: &[u8]) -> Vec<u8> {
+        let mut timestamp = DateTimeAsMicroseconds::now();
+        timestamp.unix_microseconds -= seconds_ago * 1_000_000;
+
+        EncryptedBody {
+            salt: EncryptedBody::random_salt(),
+            timestamp,
+            body: body.to_vec(),
+        }
+        .encrypt(key)
+    }
+
+    #[test]
+    fn open_request_body_gives_the_body_and_how_it_came_encrypted() {
+        let keys = BodyEncryptionKeys::new(vec![key("old", 1), key("current", 2)]);
+        let bytes = request_body(&http_key(2), 0, br#"{"id":5}"#);
+
+        let opened = keys.open_request_body(&bytes).unwrap();
+
+        assert_eq!(opened.body, br#"{"id":5}"#);
+        assert_eq!(opened.encryption_info.key.get_id(), "current");
+        assert_eq!(opened.encryption_info.salt, bytes[..16]);
+        assert_eq!(opened.encryption_info.record_size, 4096);
+
+        // Debug: the length of the body, not the body.
+        let shown = format!("{opened:?}");
+        assert!(shown.contains("body_len: 8"), "{shown}");
+        assert!(!shown.contains("id\\\":5"), "{shown}");
+    }
+
+    #[test]
+    fn open_request_body_accepts_a_body_once() {
+        let keys = BodyEncryptionKeys::new(vec![key("k", 1)]);
+        let bytes = request_body(&http_key(1), 0, b"transfer");
+
+        assert!(keys.open_request_body(&bytes).is_ok());
+
+        let refusal = keys.open_request_body(&bytes).unwrap_err();
+        assert_eq!(refusal, RequestBodyRefusal::SaltSeen);
+        assert_eq!(refusal.status_code(), 403);
+        assert_eq!(
+            refusal.to_string(),
+            "Refused the encrypted request body (Content-Encoding: aes128gcm): a body with this salt was already accepted. A body is accepted once: a retry encrypts it again"
+        );
+
+        // The same body encrypted again - a fresh salt - is another body.
+        assert!(keys
+            .open_request_body(&request_body(&http_key(1), 0, b"transfer"))
+            .is_ok());
+    }
+
+    #[test]
+    fn open_request_body_refuses_a_clock_too_far_off() {
+        let keys = BodyEncryptionKeys::new(vec![key("k", 1)]);
+
+        for seconds_ago in [60, -60] {
+            let refusal = keys
+                .open_request_body(&request_body(&http_key(1), seconds_ago, b"x"))
+                .unwrap_err();
+
+            let RequestBodyRefusal::ClockOff { off, max } = refusal else {
+                panic!("{refusal:?}");
+            };
+            assert!(off >= Duration::from_secs(59), "{off:?}");
+            assert_eq!(max, BodyEncryptionKeys::DEFAULT_MAX_CLOCK_SKEW);
+            assert_eq!(refusal.status_code(), 403);
+            assert!(
+                refusal.to_string().starts_with(
+                    "Refused the encrypted request body (Content-Encoding: aes128gcm): the sender's clock (its timestamp) is "
+                ),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_request_body_refuses_what_does_not_open() {
+        let keys = BodyEncryptionKeys::new(vec![key("k", 1)]);
+
+        let refusal = keys
+            .open_request_body(&request_body(&http_key(2), 0, b"x"))
+            .unwrap_err();
+        assert_eq!(refusal, RequestBodyRefusal::DoesNotOpen(WrongKeyOrDamaged));
+        assert_eq!(refusal.status_code(), 400);
+        assert_eq!(
+            refusal.to_string(),
+            "Can not read the encrypted request body (Content-Encoding: aes128gcm): a record does not open: the key is wrong or the body is damaged"
+        );
+
+        // Empty bytes carry nothing encrypted: the caller hands an empty body on before.
+        assert_eq!(
+            keys.open_request_body(b"").unwrap_err(),
+            RequestBodyRefusal::DoesNotOpen(NotEncrypted)
+        );
+        assert_eq!(
+            keys.open_request_body(b"plain").unwrap_err(),
+            RequestBodyRefusal::DoesNotOpen(NotEncrypted)
+        );
+
+        // No keys at all: nothing opens it.
+        assert_eq!(
+            BodyEncryptionKeys::default()
+                .open_request_body(&request_body(&http_key(1), 0, b"x"))
+                .unwrap_err(),
+            RequestBodyRefusal::DoesNotOpen(WrongKeyOrDamaged)
+        );
+    }
+
+    /// One guard for the keys: a body opened by hand is a replay to the server they are handed
+    /// to, which checks with the same guard.
+    #[test]
+    fn a_body_opened_by_hand_is_a_replay_to_the_server() {
+        let keys = BodyEncryptionKeys::new(vec![key("k", 1)]);
+        let bytes = request_body(&http_key(1), 0, b"x");
+
+        keys.open_request_body(&bytes).unwrap();
+
+        let refusal = open_and_accept(&keys.snapshot(), &keys.replay_guard(), &bytes).unwrap_err();
+        assert_eq!(refusal, RequestBodyRefusal::SaltSeen);
     }
 }

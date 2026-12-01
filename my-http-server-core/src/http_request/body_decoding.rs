@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use my_http_utils::encryption::{EncryptedBody, HttpBodyDecryptError, AES128GCM_CONTENT_ENCODING};
+use my_http_utils::encryption::AES128GCM_CONTENT_ENCODING;
 
 use crate::{
-    body_encryption_keys::open_request_body,
-    replay_guard::{Replay, ReplayGuard},
-    BodyEncryptionKey, BodyEncryptionKeys, ContentEncoding, EncryptionInfo, HttpFailResult,
-    HttpOutput, HttpResponseHeaders, WebContentType,
+    body_encryption_keys::open_and_accept, replay_guard::ReplayGuard, BodyEncryptionKey,
+    BodyEncryptionKeys, ContentEncoding, EncryptionInfo, HttpFailResult, HttpOutput,
+    HttpResponseHeaders, OpenedRequestBody, RequestBodyRefusal, WebContentType,
 };
 
 /// The content codings a request body may come in, as a `415` lists them in `Accept-Encoding`
@@ -102,21 +101,12 @@ impl BodyDecoding {
                     return Ok(DecodedBody::plain(body));
                 }
 
-                let (key, opened) = open_request_body(&keys, &body).map_err(body_does_not_open)?;
-
-                let EncryptedBody {
-                    salt,
-                    timestamp,
-                    body: plain,
-                } = opened;
-
                 // A replay is refused before the body is decompressed: a copy costs no more than
                 // its decryption.
-                replay_guard
-                    .accept(salt, timestamp)
-                    .map_err(replay_refused)?;
-
-                let encryption_info = EncryptionInfo::new(key.clone(), &body, salt, timestamp);
+                let OpenedRequestBody {
+                    encryption_info,
+                    body: plain,
+                } = open_and_accept(&keys, &replay_guard, &body).map_err(refused)?;
 
                 let bytes = match then {
                     ContentEncoding::None => plain,
@@ -197,33 +187,17 @@ fn no_key_to_decrypt_the_body() -> HttpFailResult {
     )
 }
 
-/// `403`: the body opened, and it is a replay - or the clocks are too far apart to tell. The text
-/// says which, and how far off the clocks are: a client whose clock drifts is refused on every
-/// call, and this is how it learns why.
-fn replay_refused(replay: Replay) -> HttpFailResult {
-    let reason = match replay {
-        Replay::ClockOff { off, max } => format!(
-            "Refused the encrypted request body (Content-Encoding: {}): the sender's clock (its timestamp) is {:?} off the server's clock, and at most {:?} either way is accepted",
-            AES128GCM_CONTENT_ENCODING, off, max
-        ),
-        Replay::SaltSeen => format!(
-            "Refused the encrypted request body (Content-Encoding: {}): a body with this salt was already accepted. A body is accepted once: a retry encrypts it again",
-            AES128GCM_CONTENT_ENCODING
-        ),
-    };
-
-    HttpFailResult::as_forbidden(Some(reason))
-}
-
-/// `400`, the way a compressed body that does not decode is answered: the client sent a body the
-/// server can not read - no key opens it, it is damaged or cut short, or what it holds is shorter
-/// than the sender's clock it has to start with. The text does not say how many keys the server
-/// has.
-fn body_does_not_open(err: HttpBodyDecryptError) -> HttpFailResult {
-    HttpFailResult::as_validation_error(format!(
-        "Can not read the encrypted request body (Content-Encoding: {}): {}",
-        AES128GCM_CONTENT_ENCODING, err
-    ))
+/// The answer to an encrypted body which was refused: `400` for one which does not open, `403` for
+/// a replay, with the text of [`RequestBodyRefusal`].
+fn refused(refusal: RequestBodyRefusal) -> HttpFailResult {
+    match refusal {
+        RequestBodyRefusal::DoesNotOpen(_) => {
+            HttpFailResult::as_validation_error(refusal.to_string())
+        }
+        RequestBodyRefusal::ClockOff { .. } | RequestBodyRefusal::SaltSeen => {
+            HttpFailResult::as_forbidden(Some(refusal.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]
