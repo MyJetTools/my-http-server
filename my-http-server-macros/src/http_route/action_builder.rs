@@ -47,6 +47,13 @@ impl ActionMethod{
   pub fn requires_json_content_type(&self) -> bool {
     matches!(self, ActionMethod::Post | ActionMethod::Put | ActionMethod::Delete)
   }
+
+  /// The methods whose route checks where a browser request comes from (see
+  /// `my_http_server::controllers::check_sec_fetch_site`): all but `OPTIONS`, which is the
+  /// browser's own preflight, sent without cookies and without a body.
+  pub fn checks_sec_fetch_site(&self) -> bool {
+    !matches!(self, ActionMethod::Options)
+  }
 }
 
 
@@ -79,6 +86,9 @@ pub struct ActionParameters<'s>{
     #[allow_ident]
     pub input_data: Option<&'s str>,
     pub authorized: Option<ShouldBeAuthorized>,
+    /// The `Sec-Fetch-Site` values the route takes, `"null"` for no header; see
+    /// `super::sec_fetch_site`.
+    pub cross_origin: Option<Vec<&'s str>>,
     pub result: Option<Vec<HttpActionResult<'s>>>,
 }
 
@@ -206,8 +216,15 @@ pub fn build_action(attr: TokenStream, input: TokenStream) -> Result<TokenStream
 
     let http_fail_result = crate::consts::get_http_fail_result();
 
+    let sec_fetch_site_check = super::sec_fetch_site::generate_sec_fetch_site_check(
+        &action_parameters.method,
+        action_parameters.cross_origin.as_deref(),
+        tokens_object.try_get_named_param("cross_origin"),
+    )?;
+
     let handle_request = super::generate_handle_request_fn(
         action_parameters.input_data,
+        sec_fetch_site_check,
         action_parameters.method.requires_json_content_type(),
     );
 

@@ -50,6 +50,7 @@ use crate::app::AppContext;
     controller: "ControllerName",
     input_data: "InputModelName",
     authorized: Yes | No | YesWithClaims(["claim1", "claim2"]),  // Optional: authorization config
+    cross_origin: ["same-origin", "none", "null"] | ["*"],  // Optional: the Sec-Fetch-Site values taken ("null": no header, "*": any request); default: "same-origin", "null"
     result: [
         {status_code: 200, description: "Success description", model: "OptionalModel"},
         {status_code: 404, description: "Not found description"},
@@ -601,6 +602,29 @@ Actions can support deprecated routes for backward compatibility:
 ```
 All deprecated routes will still work but may be marked as deprecated in Swagger documentation.
 
+**Cross-Site Requests:**
+
+A `GET` / `POST` / `PUT` / `DELETE` route checks the `Sec-Fetch-Site` header before anything else. By default it takes two kinds of request: from a page of its own origin (`same-origin`), and without the header (not a browser: a mobile app, a script, another service). Everything else is answered `403` and the action is not called:
+- a page of another host of the same site (`same-site`);
+- a page of another site (`cross-site`), including a link on another site or in a web mail and a redirect back from an OAuth login or a payment page;
+- a URL the user opened themselves (`none`): the address bar, a bookmark, a link opened from a mail client or a messenger.
+
+A route that serves a page or a file people open by a link, or that is called from elsewhere, lists what it takes in `cross_origin`. `"null"` stands for no header, and `["*"]` takes any request:
+```rust
+#[http_route(
+    method: "GET",
+    route: "/files/{id}",
+    cross_origin: ["*"],
+    // ... other parameters
+)]
+```
+The list replaces the default; it does not add to it. These do not compile:
+- a list that takes `"cross-site"` without `"same-site"` and `"same-origin"`, or `"same-site"` without `"same-origin"`;
+- `"*"` with anything else;
+- an empty list or an unknown value.
+
+An `OPTIONS` route (a CORS preflight, without cookies) is not checked, `HEAD` reaches no route, and middlewares (static files, Swagger, WebSockets) are not routes.
+
 ### 8. Module Organization
 
 **Controller group module (`controllers/{group}/mod.rs`):**
@@ -837,6 +861,8 @@ The framework supports OPTIONS method for CORS preflight requests. Register OPTI
     // ...
 )]
 ```
+
+An `OPTIONS` route is not checked for `Sec-Fetch-Site`: the preflight carries no cookies and no body. `cross_origin` on it does not compile; a route meant for other sites lists `"cross-site"` in its own `cross_origin`.
 
 ### Enums as Input Types
 

@@ -37,3 +37,5 @@ The framework supports OPTIONS method for CORS preflight requests. Register OPTI
     // ...
 )]
 ```
+
+An `OPTIONS` route is not checked for `Sec-Fetch-Site`: the preflight carries no cookies and no body. `cross_origin` on it does not compile; a route meant for other sites lists `"cross-site"` in its own `cross_origin`.

@@ -2,8 +2,12 @@ use std::str::FromStr;
 
 use proc_macro2::TokenStream;
 
+/// `sec_fetch_site_check` is the route's `Sec-Fetch-Site` check (see `super::sec_fetch_site`),
+/// put before anything else: a request the route does not take is answered `403` before its body
+/// is looked at.
 pub fn generate_handle_request_fn(
     input_data: Option<&str>,
+    sec_fetch_site_check: TokenStream,
     requires_json_content_type: bool,
 ) -> TokenStream {
     if let Some(input_data) = input_data {
@@ -23,6 +27,8 @@ pub fn generate_handle_request_fn(
         };
 
         quote::quote! {
+            #sec_fetch_site_check
+
             #check_json_content_type
 
             // Model parsing now lives in my-http-utils (`parse` / `parse_with_body_stream` over
@@ -88,6 +94,10 @@ pub fn generate_handle_request_fn(
             handle_request(self, input_data, ctx).await
         }
     } else {
-        quote::quote!(handle_request(self, ctx).await)
+        quote::quote! {
+            #sec_fetch_site_check
+
+            handle_request(self, ctx).await
+        }
     }
 }

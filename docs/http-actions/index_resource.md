@@ -54,6 +54,7 @@ use crate::app::AppContext;
     controller: "ControllerName",
     input_data: "InputModelName",
     authorized: Yes | No | YesWithClaims(["claim1", "claim2"]),  // Optional: authorization config
+    cross_origin: ["same-origin", "none", "null"] | ["*"],  // Optional: the Sec-Fetch-Site values taken ("null": no header, "*": any request); default: "same-origin", "null"
     result: [
         {status_code: 200, description: "Success description", model: "OptionalModel"},
         {status_code: 404, description: "Not found description"},
@@ -162,10 +163,11 @@ This pattern requires:
 | [`shared-models`](shared-models.md) | Models of an API a UI consumes live in a wasm-clean `rest-api-shared` crate with a `server` feature |
 | [`responses`](responses.md) | `HttpOutput`: JSON, text, HTML, YAML, empty, file, redirect, `304` with an ETag (`if_none_match_matches`), content types, custom status and headers, streaming, gzip compression, aes128gcm encryption (`encode`) |
 | [`errors`](errors.md) | `HttpFailResult` helpers and their log / telemetry flags, custom statuses; centralized domain → HTTP error conversions in `errors.rs` |
-| [`registration-and-startup`](registration-and-startup.md) | `build_controllers` on a `ControllersMiddleware`, authorization levels, deprecated routes, module exports, starting `MyHttpServer` with Swagger, server settings (`set_tcp_nodelay`, body limits, `set_body_encryption_keys`) |
+| [`registration-and-startup`](registration-and-startup.md) | `build_controllers` on a `ControllersMiddleware`, authorization levels, deprecated routes, cross-site requests (`cross_origin`), module exports, starting `MyHttpServer` with Swagger, server settings (`set_tcp_nodelay`, body limits, `set_body_encryption_keys`) |
 | [`example`](example.md) | Two complete action files: a GET with a query and a JSON response, a POST with a JSON body and an empty response |
-| [`troubleshooting`](troubleshooting.md) | Common compilation errors of `http_route` and response models |
+| [`troubleshooting`](troubleshooting.md) | Common compilation errors of `http_route` and response models; the `415` and `403` a route answers on its own |
 | [`routes`](routes.md) | Path parameters in routes, model routes, the OPTIONS method |
+| [`cross-site-requests`](cross-site-requests.md) | The `Sec-Fetch-Site` check of every `GET` / `POST` / `PUT` / `DELETE` route: the default (`same-origin` and no header), `cross_origin` lists, `["*"]` and the rules they follow, what is not checked (`OPTIONS`, `HEAD`, middlewares), the `403`, how it adds up with my-reverse-proxy (`allowed_origins`, its CORS) |
 | [`field-validation`](field-validation.md) | Field validators (with and without `HttpContext`), custom `#[http_input_field]` types, debugging input parsing |
 | [`enums`](enums.md) | `MyHttpStringEnum` / `MyHttpIntegerEnum` as input types and their case attributes |
 | [`client-ip`](client-ip.md) | The client ip from `get_ip()` — never parse `X-Forwarded-For` by hand; the host from `try_get_host()` |

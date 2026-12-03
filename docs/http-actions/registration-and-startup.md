@@ -62,6 +62,29 @@ Actions can support deprecated routes for backward compatibility:
 ```
 All deprecated routes will still work but may be marked as deprecated in Swagger documentation.
 
+**Cross-Site Requests:**
+
+A `GET` / `POST` / `PUT` / `DELETE` route checks the `Sec-Fetch-Site` header before anything else. By default it takes two kinds of request: from a page of its own origin (`same-origin`), and without the header (not a browser: a mobile app, a script, another service). Everything else is answered `403` and the action is not called:
+- a page of another host of the same site (`same-site`);
+- a page of another site (`cross-site`), including a link on another site or in a web mail and a redirect back from an OAuth login or a payment page;
+- a URL the user opened themselves (`none`): the address bar, a bookmark, a link opened from a mail client or a messenger.
+
+A route that serves a page or a file people open by a link, or that is called from elsewhere, lists what it takes in `cross_origin`. `"null"` stands for no header, and `["*"]` takes any request:
+```rust
+#[http_route(
+    method: "GET",
+    route: "/files/{id}",
+    cross_origin: ["*"],
+    // ... other parameters
+)]
+```
+The list replaces the default; it does not add to it. These do not compile:
+- a list that takes `"cross-site"` without `"same-site"` and `"same-origin"`, or `"same-site"` without `"same-origin"`;
+- `"*"` with anything else;
+- an empty list or an unknown value.
+
+An `OPTIONS` route (a CORS preflight, without cookies) is not checked, `HEAD` reaches no route, and middlewares (static files, Swagger, WebSockets) are not routes. See [`cross-site-requests`](cross-site-requests.md).
+
 ## Module Organization
 
 **Controller group module (`controllers/{group}/mod.rs`):**
