@@ -40,6 +40,13 @@ impl ActionMethod{
         }
     }
   }
+
+  /// The methods whose JSON body has to come as `application/json` (see
+  /// `my_http_server::controllers::check_json_content_type`): the ones that change something.
+  /// A `GET` / `OPTIONS` route is not checked.
+  pub fn requires_json_content_type(&self) -> bool {
+    matches!(self, ActionMethod::Post | ActionMethod::Put | ActionMethod::Delete)
+  }
 }
 
 
@@ -199,7 +206,10 @@ pub fn build_action(attr: TokenStream, input: TokenStream) -> Result<TokenStream
 
     let http_fail_result = crate::consts::get_http_fail_result();
 
-    let handle_request = super::generate_handle_request_fn(action_parameters.input_data);
+    let handle_request = super::generate_handle_request_fn(
+        action_parameters.input_data,
+        action_parameters.method.requires_json_content_type(),
+    );
 
     let model_routes: proc_macro2::TokenStream = if let Some(input_data) = &action_parameters.input_data{
         let input_data = proc_macro2::TokenStream::from_str(input_data).unwrap();

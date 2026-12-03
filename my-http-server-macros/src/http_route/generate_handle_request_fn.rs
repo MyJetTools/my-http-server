@@ -2,10 +2,29 @@ use std::str::FromStr;
 
 use proc_macro2::TokenStream;
 
-pub fn generate_handle_request_fn(input_data: Option<&str>) -> TokenStream {
+pub fn generate_handle_request_fn(
+    input_data: Option<&str>,
+    requires_json_content_type: bool,
+) -> TokenStream {
     if let Some(input_data) = input_data {
         let input_data = TokenStream::from_str(input_data).unwrap();
+
+        // A JSON body on a POST / PUT / DELETE route comes as `application/json`, or the action
+        // is not called (415): another site's page can send `text/plain` or a form without a
+        // CORS preflight, never `application/json`. Checked before the body is touched.
+        let check_json_content_type = if requires_json_content_type {
+            quote::quote! {
+                if #input_data::READS_BODY_JSON {
+                    my_http_server::controllers::check_json_content_type(&ctx.request)?;
+                }
+            }
+        } else {
+            quote::quote!()
+        };
+
         quote::quote! {
+            #check_json_content_type
+
             // Model parsing now lives in my-http-utils (`parse` / `parse_with_body_stream` over
             // the transport-free `THttpRequest`). The model's own consts say how the body reaches
             // it:

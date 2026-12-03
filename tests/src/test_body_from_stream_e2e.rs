@@ -86,6 +86,50 @@ pub mod echo_email {
     }
 }
 
+/// The same fields as form data. A JSON route takes only `application/json`, so a url-encoded
+/// body - which can only be parsed whole - is sent here.
+pub mod echo_form {
+    use my_http_server::macros::*;
+    use my_http_server::*;
+
+    #[derive(MyHttpInput)]
+    pub struct EchoFormHttpInput {
+        #[http_header(name = "X-Test-Id", description = "Test id")]
+        pub test_id: String,
+
+        #[http_form_data(name = "email", description = "Email")]
+        pub email: String,
+
+        #[http_form_data(name = "note", description = "Note")]
+        pub note: Option<String>,
+    }
+
+    #[http_route(
+        method: "POST",
+        route: "/echo-form",
+        controller: "Test",
+        summary: "Echo form",
+        description: "Echoes the named fields of a form",
+        input_data: "EchoFormHttpInput",
+        result: [
+            { status_code: 200, description: "Ok" },
+        ]
+    )]
+    pub struct EchoFormAction;
+
+    async fn handle_request(
+        _action: &EchoFormAction,
+        input_data: EchoFormHttpInput,
+        _ctx: &mut HttpContext,
+    ) -> Result<HttpOkResult, HttpFailResult> {
+        let result = format!("email={},note={:?}", input_data.email, input_data.note);
+
+        super::set_outcome(input_data.test_id, result.clone());
+
+        HttpOutput::as_text(result).into_ok_result(true).into()
+    }
+}
+
 /// Reads the body before the controllers get to it, as a logging or signing middleware would.
 struct MaterializeBodyMiddleware;
 
@@ -134,6 +178,7 @@ async fn start_server(setup: ServerSetup) -> u16 {
 
     let mut controllers = ControllersMiddleware::new(None, None);
     controllers.register_post_action(Arc::new(echo_email::EchoEmailAction));
+    controllers.register_post_action(Arc::new(echo_form::EchoFormAction));
 
     let mut server = MyHttpServer::new(SocketAddr::from(([127, 0, 0, 1], port)));
 
@@ -169,6 +214,14 @@ fn request_head(id: &str, content_type: &str, framing: &str) -> String {
     format!(
         "POST /echo-email HTTP/1.1\r\nHost: localhost\r\nX-Test-Id: {}\r\nContent-Type: {}\r\n{}\r\nConnection: close\r\n\r\n",
         id, content_type, framing
+    )
+}
+
+/// A url-encoded form, to the form-data route.
+fn form_request_head(id: &str, framing: &str) -> String {
+    format!(
+        "POST /echo-form HTTP/1.1\r\nHost: localhost\r\nX-Test-Id: {}\r\nContent-Type: application/x-www-form-urlencoded\r\n{}\r\nConnection: close\r\n\r\n",
+        id, framing
     )
 }
 
@@ -437,11 +490,7 @@ async fn a_url_encoded_body_is_parsed() {
     let id = test_id("url-encoded");
 
     let body: &[u8] = b"pad=xyz&email=a%40b.c&note=hi";
-    let head = request_head(
-        &id,
-        "application/x-www-form-urlencoded",
-        &format!("Content-Length: {}", body.len()),
-    );
+    let head = form_request_head(&id, &format!("Content-Length: {}", body.len()));
 
     let response = send_in_pieces(port, head, &[&body[..10], &body[10..]]).await;
 
@@ -513,8 +562,9 @@ async fn a_body_a_middleware_materialized_is_parsed_from_it() {
 }
 
 /// Sends one HTTP/2 request with a url-encoded body and no `Content-Length` — the normal shape of
-/// an h2 body of unknown size. `reset` aborts it with `RST_STREAM(NO_ERROR)` after the first
-/// piece instead of ending the stream, which hyper hands on as an ordinary end of body.
+/// an h2 body of unknown size — to the form-data route. `reset` aborts it with
+/// `RST_STREAM(NO_ERROR)` after the first piece instead of ending the stream, which hyper hands on
+/// as an ordinary end of body.
 async fn h2_send(port: u16, id: &str, reset: bool) -> Option<u16> {
     let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
 
@@ -525,7 +575,7 @@ async fn h2_send(port: u16, id: &str, reset: bool) -> Option<u16> {
 
     let request = http::Request::builder()
         .method("POST")
-        .uri("http://localhost/echo-email")
+        .uri("http://localhost/echo-form")
         .header("x-test-id", id)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(())

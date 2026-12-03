@@ -7,7 +7,7 @@ Input models use the `MyHttpInput` derive macro and specify where data comes fro
 1. **Query Parameters** (`#[http_query]`) - For GET requests and URL query strings
 2. **Path Parameters** (`#[http_path]`) - For route path variables like `/api/users/{id}`
 3. **HTTP Headers** (`#[http_header]`) - For reading HTTP headers
-4. **Body Data** (`#[http_body]`) - For JSON body in POST/PUT requests
+4. **Body Data** (`#[http_body]`) - For JSON body (`Content-Type: application/json`) in POST/PUT/DELETE requests
 5. **Form Data** (`#[http_form_data]`) - For multipart/form-data requests
 6. **Raw Body** (`#[http_body_raw]`) - For raw body content (only one field allowed)
 7. **Streamed Body** (`#[http_body_as_stream]`) - Reads the body in chunks instead of materializing it (uploads, proxying) — topic [`streamed-body`](streamed-body.md)
@@ -179,6 +179,8 @@ pub struct SearchInputModel {
 **Note:** You cannot mix `http_body`, `http_form_data`, `http_body_raw` and `http_body_as_stream` in the same model - only one body type is allowed per input model.
 
 **How the body is read.** A `#[http_body]` / `#[http_form_data]` body is parsed as it comes off the wire rather than collected first. Of a JSON body only the members the model reads are kept; the rest is still read, and let go, before the action runs — so a body cut short never reaches it, and the connection can be used again. A url-encoded or multipart body can only be parsed whole and is collected first. A body that announced a `Content-Encoding`, or that a middleware has already read, is parsed from the materialized (decoded) bytes instead. That includes an encrypted body (`aes128gcm`), decrypted with the server's `BodyEncryptionKeys`. `#[http_body_raw]` always gets the whole body. A malformed JSON body is answered `412` as soon as the broken part arrives.
+
+**A JSON body comes as `application/json`.** On a `POST` / `PUT` / `DELETE` route whose model has `#[http_body]` fields or a `#[http_body_raw]` `RawDataTyped<T>`, the request has to say `Content-Type: application/json`; parameters such as `; charset=utf-8` are fine, and case does not matter. Any other type (`text/plain`, a url-encoded form, multipart) or no `Content-Type` at all is answered `415` before the body is read, and the action is not called. Those are the types a page on another site can send without a CORS preflight, so this keeps such requests (CSRF) away from the action; a browser sends `application/json` to another origin only after a preflight the server has allowed. The client built from the model already sends `application/json`. Not checked: a raw `#[http_body_raw]` (`Vec<u8>`, `RawData`, `String`), `#[http_form_data]`, `#[http_body_as_stream]`, and `GET` routes.
 
 **Note on Field Transformations:** The `to_lowercase` and `to_uppercase` attributes work only with `String` types, not with other types like `Option<String>` or numeric types.
 

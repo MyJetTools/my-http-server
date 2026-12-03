@@ -42,3 +42,6 @@ pub mod test_connections_counter_e2e;
 
 #[cfg(test)]
 pub mod test_header_read_timeout_e2e;
+
+#[cfg(test)]
+pub mod test_json_content_type_e2e;

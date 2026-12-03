@@ -52,3 +52,11 @@ summary: "Summary",
 **Cause:** The `MyHttpObjectStructure` trait is not in scope.
 
 **Solution:** Ensure you have `use my_http_server::macros::*;` at the top of your file, which brings `MyHttpObjectStructure` into scope.
+
+## Common Runtime Responses
+
+### `415 Unsupported Media Type` from a route that takes JSON
+
+**Cause:** The route is a `POST` / `PUT` / `DELETE` whose model reads a JSON body (`#[http_body]` fields or `#[http_body_raw] RawDataTyped<T>`), and the request did not say `Content-Type: application/json`: it sent `text/plain` (what `fetch` and `navigator.sendBeacon` put on a string body), a form, multipart, or no `Content-Type` at all. The action was not called. See "A JSON body comes as `application/json`" in [`input-models`](input-models.md).
+
+**Solution:** Send the body with `Content-Type: application/json` (`; charset=utf-8` may follow). In a browser: `fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body })`; for `sendBeacon`, a `Blob` with `type: "application/json"`. A request with no body to such a route needs the header as well.
