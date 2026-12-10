@@ -135,6 +135,16 @@ impl<TCtx: Send + Sync + Default + 'static> my_http_server_web_sockets::MyWebSoc
                         #[cfg(feature = "with-telemetry")]
                         let started = rust_extensions::date_time::DateTimeAsMicroseconds::now();
 
+                        // Numbered as it starts, before the events of its callback: see the
+                        // request event in my-http-server-core.
+                        #[cfg(feature = "with-telemetry")]
+                        let event_numbers =
+                            if my_telemetry::TELEMETRY_INTERFACE.is_telemetry_set_up() {
+                                ctx.take_event_numbers()
+                            } else {
+                                my_telemetry::EventNumbers::default()
+                            };
+
                         let json_first_line_iterator: JsonFirstLineIterator =
                             value.as_bytes().into();
                         let message = SignalRMessage::parse(&json_first_line_iterator);
@@ -179,7 +189,7 @@ impl<TCtx: Send + Sync + Default + 'static> my_http_server_web_sockets::MyWebSoc
                         match _result {
                             Ok(my_telemetry) => {
                                 if my_telemetry.get_write_telemetry() {
-                                    my_telemetry::TELEMETRY_INTERFACE.write_success(
+                                    my_telemetry::TELEMETRY_INTERFACE.write_success_with_numbers(
                                         &ctx,
                                         started,
                                         format!("[SignalR] {}", target),
@@ -188,11 +198,12 @@ impl<TCtx: Send + Sync + Default + 'static> my_http_server_web_sockets::MyWebSoc
                                             .tags
                                             .add_ip(my_web_socket.addr.ip_as_string())
                                             .build(),
+                                        event_numbers,
                                     );
                                 }
                             }
                             Err(err) => {
-                                my_telemetry::TELEMETRY_INTERFACE.write_fail(
+                                my_telemetry::TELEMETRY_INTERFACE.write_fail_with_numbers(
                                     &ctx,
                                     started,
                                     target,
@@ -200,6 +211,7 @@ impl<TCtx: Send + Sync + Default + 'static> my_http_server_web_sockets::MyWebSoc
                                     TelemetryEventTagsBuilder::new()
                                         .add_ip(my_web_socket.addr.ip_as_string())
                                         .build(),
+                                    event_numbers,
                                 );
                             }
                         }

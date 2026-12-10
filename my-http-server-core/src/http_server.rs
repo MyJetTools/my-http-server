@@ -976,6 +976,16 @@ pub async fn handle_requests(
     #[cfg(feature = "with-telemetry")]
     let ctx = request_ctx.telemetry_context.clone();
 
+    // The request event is written at the end, but numbered as it starts: numbers taken at the
+    // end - plain `write_success` / `write_fail` - put it after the events of its own handler.
+    // Nothing is taken while telemetry is not set up, as `write_success` takes nothing then.
+    #[cfg(feature = "with-telemetry")]
+    let event_numbers = if my_telemetry::TELEMETRY_INTERFACE.is_telemetry_set_up() {
+        ctx.take_event_numbers()
+    } else {
+        my_telemetry::EventNumbers::default()
+    };
+
     let request_data = Arc::new(HttpRequestData {
         method,
         path: request_ctx.request.get_path().to_string(),
@@ -1070,12 +1080,13 @@ pub async fn handle_requests(
                     tags = tags.add("client_id", client_id.to_string());
                 }
 
-                my_telemetry::TELEMETRY_INTERFACE.write_fail(
+                my_telemetry::TELEMETRY_INTERFACE.write_fail_with_numbers(
                     &ctx,
                     request_data.started,
                     format!("[{}]{}", request_data.method, request_data.path.to_string()),
                     format!("Panic: {}", panic_msg),
                     tags.build(),
+                    event_numbers,
                 );
             }
 
@@ -1123,12 +1134,13 @@ pub async fn handle_requests(
                         format!("[{}]{}", request_data.method, request_data.path)
                     };
 
-                    my_telemetry::TELEMETRY_INTERFACE.write_success(
+                    my_telemetry::TELEMETRY_INTERFACE.write_success_with_numbers(
                         &ctx,
                         request_data.started,
                         telemetry_data,
                         format!("Status code: {}", ok_result.output.get_status_code()),
                         tags.into(),
+                        event_numbers,
                     );
                 }
             }
@@ -1190,12 +1202,13 @@ pub async fn handle_requests(
                         format!("[{}]{}", request_data.method, request_data.path)
                     };
 
-                    my_telemetry::TELEMETRY_INTERFACE.write_fail(
+                    my_telemetry::TELEMETRY_INTERFACE.write_fail_with_numbers(
                         &ctx,
                         request_data.started,
                         telemetry_data,
                         format!("Status code: {}", err_result.output.get_status_code()),
                         tags.into(),
+                        event_numbers,
                     );
                 }
             }
